@@ -1,17 +1,22 @@
-version: '3.8'
-
+# Local / single-host stack — builds the backend and worker from the sibling repos
+# and brings up the whole system with `docker compose up -d --build`.
+#
+# Existing data is preserved: volume names (postgres_data, minio_data, rabbitmq_data)
+# are unchanged, and the init SQL only runs on an EMPTY postgres volume.
 services:
   postgres:
     image: "pgvector/pgvector:pg16"
     container_name: art-postgres
     ports:
-      - 5432:5432
+      - "5432:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      # Runs only on first init (empty volume); safe to keep for existing data.
+      - ./initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s
@@ -20,7 +25,7 @@ services:
     restart: always
 
   rabbitmq:
-    image: "rabbitmq:3-management"
+    image: "rabbitmq:3.13-management"
     container_name: art-rabbitmq
     ports:
       - "5672:5672"
@@ -38,7 +43,7 @@ services:
     restart: always
 
   minio:
-    image: "minio/minio:latest"
+    image: "minio/minio:RELEASE.2024-10-13T13-34-11Z"
     container_name: art-minio
     ports:
       - "9000:9000"
@@ -56,7 +61,70 @@ services:
       retries: 5
     restart: always
 
+  # One-shot: create the buckets the app needs (no-op if they already exist).
+  createbuckets:
+    image: minio/mc
+    container_name: art-createbuckets
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD};
+      mc mb --ignore-existing local/uploads;
+      mc mb --ignore-existing local/dataset;
+      echo 'Buckets ready';
+      "
+
+  backend:
+    build:
+      context: ../art-backend-ai
+    image: art-backend-ai:local
+    container_name: art-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      createbuckets:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      # No SPRING_PROFILES_ACTIVE here => default profile (ddl-auto: update),
+      # so the users table is auto-created on an existing local DB.
+      POSTGRES_HOST: postgres
+      RABBITMQ_HOST: rabbitmq
+      MINIO_HOST: minio
+    ports:
+      - "8080:8080"
+    restart: always
+
+  worker:
+    build:
+      context: ../art-python-ai
+    image: art-python-ai:local
+    container_name: art-worker
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+    volumes:
+      # CLIP weights (~1.7 GB) download once and persist here.
+      - hf_cache:/app/hf_cache
+    restart: always
+
 volumes:
   minio_data:
   postgres_data:
   rabbitmq_data:
+  hf_cache:
